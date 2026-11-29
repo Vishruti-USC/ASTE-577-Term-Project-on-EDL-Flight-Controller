@@ -49,7 +49,13 @@ CSV file cannot hold named tabs:
 Excel limits a sheet name to 31 characters, so the second tab is that
 shortening of "Critical Events & Fault Conditions". The on-screen window
 uses the full title. Each critical-event timestamp and name is also
-emailed from and to vishrutigaems@gmail.com. Set that account's
+emailed from and to vishrutigaems@gmail.com, except Retro Engines
+Shut Down. Those messages do not include Delta_t_ms. Atmospheric
+Entry Initiated includes the live console telemetry. Touchdown
+Confirmed is sent when logging stops and attaches the Word export of
+the critical-events window plus the Excel workbook. Ctrl+C or Ctrl+Z
+stops logging and leaves the console and that window open.
+Set that account's
 Gmail app password before starting:
 
   EDL_SMTP_PASS   a Gmail app password for vishrutigaems@gmail.com
@@ -64,6 +70,7 @@ import argparse
 import math
 import os
 import queue
+import signal
 import smtplib
 import ssl
 import threading
@@ -165,6 +172,7 @@ MAIL_TO = "vishrutigaems@gmail.com"
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 587
 WORKBOOK_NAME = "EDL Flight Computer data.xlsx"
+DOCX_NAME = "Critical Events & Fault Conditions.docx"
 # Excel refuses a worksheet name longer than 31 characters.
 SHEET_MAIN = "Main Console"
 SHEET_EVENTS = "Critical Events & Fault Cond."
@@ -565,6 +573,7 @@ class Record:
         self.name = name
         self.critical = critical
         self.dt = when - t0
+        self.detail = None
 
     @property
     def stamp(self):
@@ -711,6 +720,7 @@ class EventDirector:
             return
         self.touchdown = True
         self.phase = "TOUCHDOWN"
+        tick.phase = "TOUCHDOWN"
         tick.touchdown_edge = True
         tick.new_rows.append(self._emit(now, EVENT_TOUCHDOWN, True))
         self._schedule(now + RETRO_SHUTDOWN_DELAY_S, EVENT_RETRO_OFF)
@@ -1151,6 +1161,57 @@ class FlightWorkbook:
             events = list(self.event_rows)
         write_workbook(self.path, main, events)
 
+    def event_snapshot(self):
+        with self._lock:
+            return [list(row) for row in self.event_rows]
+
+
+def events_docx_path(workbook_path):
+    folder = os.path.dirname(os.path.abspath(workbook_path))
+    return os.path.join(folder, DOCX_NAME)
+
+
+def write_events_docx(path, event_rows):
+    """Word file of the critical-events window: timestamp and event only."""
+    rows_xml = []
+    for row in event_rows:
+        stamp = row[0]
+        name = row[2] if len(row) > 2 else row[-1]
+        rows_xml.append(
+            "<w:tr>"
+            "<w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc>"
+            "</w:tr>".format(xml_escape(str(stamp)), xml_escape(str(name)))
+        )
+    document = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>{}</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tblPr><w:tblW w:w="9360" w:type="dxa"/></w:tblPr>
+      {}
+    </w:tbl>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
+  </w:body>
+</w:document>
+""".format(xml_escape(WINDOW_TITLE), "".join(rows_xml))
+    content_types = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>
+"""
+    package_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>
+"""
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", package_rels)
+        zf.writestr("word/document.xml", document)
+
 
 # ---------------------------------------------------------------------------
 # Email
@@ -1159,6 +1220,25 @@ def gmail_app_password():
     """App passwords are 16 letters. Google prints them in four groups."""
     raw = os.environ.get("EDL_SMTP_PASS", "")
     return raw.strip().strip("'\"").replace(" ", "")
+
+
+def sends_immediately(name):
+    """Retro shutdown is logged only. Touchdown waits for the file attachments."""
+    return name not in (EVENT_RETRO_OFF, EVENT_TOUCHDOWN)
+
+
+def email_body(record):
+    """Critical-event mail. Delta_t_ms stays in the workbook only.
+
+    Atmospheric Entry Initiated and Touchdown Confirmed also carry the
+    live console block stored on record.detail.
+    """
+    text = "Timestamp: {stamp}\nEvent: {name}\n".format(
+        stamp=record.stamp, name=record.name
+    )
+    if record.detail:
+        text += "\n{}\n".format(record.detail)
+    return text
 
 
 class Mailer:
@@ -1189,8 +1269,17 @@ class Mailer:
         self._thread.start()
 
     def send_event(self, record):
-        if self.enabled and record.critical:
+        if self.enabled and record.critical and sends_immediately(record.name):
             self._queue.put(record)
+
+    def send_touchdown(self, record, paths):
+        record.attachments = [path for path in paths if path and os.path.isfile(path)]
+        if not self.enabled:
+            print(
+                "Touchdown Confirmed email was not sent. The Word and Excel files are saved on this Pi."
+            )
+            return
+        self._queue.put(record)
 
     def _worker(self):
         while True:
@@ -1216,11 +1305,21 @@ class Mailer:
         message["Subject"] = "EDL critical event: {}".format(record.name)
         message["From"] = MAIL_TO
         message["To"] = MAIL_TO
-        message.set_content(
-            "Timestamp: {stamp}\nEvent: {name}\nDelta_t_ms: {dt}\n".format(
-                stamp=record.stamp, name=record.name, dt=record.dt_ms
+        message.set_content(email_body(record))
+        for path in getattr(record, "attachments", None) or []:
+            with open(path, "rb") as handle:
+                payload = handle.read()
+            subtype = (
+                "vnd.openxmlformats-officedocument.wordprocessingml.document"
+                if path.lower().endswith(".docx")
+                else "vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
-        )
+            message.add_attachment(
+                payload,
+                maintype="application",
+                subtype=subtype,
+                filename=os.path.basename(path),
+            )
         context = ssl.create_default_context()
         errors = []
         # The Pi hostname often makes Gmail drop the session during EHLO.
@@ -1251,7 +1350,7 @@ class Mailer:
         if not self.enabled or self._thread is None:
             return
         self._queue.put(None)
-        self._thread.join(timeout=12.0)
+        self._thread.join(timeout=60.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1423,6 +1522,29 @@ def publish(record, display, workbook, mailer, leds):
         mailer.send_event(record)
 
 
+def hold_views(display):
+    """Leave the terminal and the critical-events window up after logging stops."""
+    print("")
+    print("Logging has stopped. This console stays as it is,")
+    print("and the {} window stays open.".format(WINDOW_TITLE))
+    print("Close that window to exit.")
+    root = display.root
+    if root is None:
+        try:
+            input("Press Enter to exit. ")
+        except (EOFError, KeyboardInterrupt):
+            print("")
+        return
+    while True:
+        try:
+            root.update()
+            time.sleep(0.05)
+        except KeyboardInterrupt:
+            print("Close the {} window to exit.".format(WINDOW_TITLE))
+        except Exception:
+            break
+
+
 def calibrate_sensors(mpu, bmp, seconds):
     print("Hold the package still for {:.1f} s to calibrate the MPU-6050 and BMP280...".format(seconds))
     time.sleep(0.3)
@@ -1460,7 +1582,7 @@ def calibrate_sensors(mpu, bmp, seconds):
 
 
 def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
-               bmp_interval, drop_height_m):
+               bmp_interval, drop_height_m, stop):
     accel_bias, gyro_bias, f_align, baseline_alt_m = calibrate_sensors(mpu, bmp, calibrate_s)
     est = InertialEstimator()
     est.align(f_align)
@@ -1487,7 +1609,15 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
     print("Release the package when the critical-events window shows T0.\n")
 
     t0 = time.perf_counter()
+    f_raw, w_raw = read_mpu6050(mpu)
+    state0 = est.update(vsub(f_raw, accel_bias), vsub(w_raw, gyro_bias), t0)
     opening = director.start(t0)
+    opening_tick = Tick()
+    opening_tick.phase = director.phase
+    opening_tick.entry_speed = director.speed
+    opening_tick.heat_flux = director.heat
+    opening_tick.load_factor = director.n_load
+    opening.detail = format_telemetry(0.0, state0, bmp_data, opening_tick)
     publish(opening, display, workbook, mailer, leds)
     display.pump()
 
@@ -1498,6 +1628,9 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
 
     try:
         while True:
+            if stop["flag"]:
+                print("\nLogging stopped by user.")
+                break
             now = time.perf_counter()
             elapsed = now - t0
             if duration > 0.0 and elapsed >= duration:
@@ -1517,6 +1650,8 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
                 bmp_fresh,
             )
             for record in tick.new_rows:
+                if record.name == EVENT_TOUCHDOWN:
+                    record.detail = format_telemetry(elapsed, state, bmp_data, tick)
                 publish(record, display, workbook, mailer, leds)
 
             if tick.start_countdown:
@@ -1546,6 +1681,7 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
         print("\nLogging stopped by user.")
     except OSError as exc:
         print("\nI/O error during logging: {}".format(exc))
+    return director
 
 
 # ---------------------------------------------------------------------------
@@ -1679,6 +1815,51 @@ def run_self_test():
     _check("stamp T0", format_stamp(0.0) == "T0", format_stamp(0.0))
     _check("stamp delta", format_stamp(0.2104) == "T0 + 210 ms", format_stamp(0.2104))
 
+    held = _synth_state(0.0, DROP_HEIGHT_M, 1.0)
+    held["lin_acc"] = (-0.028, 0.016, -0.030)
+    bmp = {"pressure_hpa": 956.68, "temp_c": 24.54, "rel_alt_m": -0.11}
+    hold_tick = Tick()
+    hold_tick.phase = "HOLD"
+    entry = Record(0.0, EVENT_ENTRY, True, 0.0)
+    entry.detail = format_telemetry(0.0, held, bmp, hold_tick)
+    entry_mail = email_body(entry)
+    _check(
+        "entry email",
+        "Delta_t_ms" not in entry_mail
+        and "Timestamp: T0\nEvent: Atmospheric Entry Initiated\n" in entry_mail
+        and "[STILL | HOLD]" in entry_mail
+        and "lin acc" in entry_mail
+        and "bmp280" in entry_mail
+        and "tgo n/a" in entry_mail,
+        "console block, no delta",
+    )
+    other_mail = email_body(Record(0.2104, EVENT_HEAT, True, 0.0))
+    _check(
+        "other email",
+        other_mail == "Timestamp: T0 + 210 ms\nEvent: Peak Heat Flux (max. Q)\n"
+        and "lin acc" not in other_mail,
+        "timestamp and event only",
+    )
+    impact = _synth_state(1.32, DROP_HEIGHT_M, 1.32)
+    td_tick = Tick()
+    td_tick.phase = "TOUCHDOWN"
+    td_tick.entry_speed = 6702.3
+    td_tick.heat_flux = 485917.5
+    td_tick.load_factor = 0.281
+    touch = Record(3.579, EVENT_TOUCHDOWN, True, 0.0)
+    touch.detail = format_telemetry(3.579, impact, bmp, td_tick)
+    touch_mail = email_body(touch)
+    _check(
+        "touchdown email",
+        "Delta_t_ms" not in touch_mail
+        and "Event: Touchdown Confirmed\n" in touch_mail
+        and "[IMPACT | TOUCHDOWN]" in touch_mail
+        and "lin vel" in touch_mail
+        and "ang disp" in touch_mail
+        and "entry" in touch_mail,
+        "impact block, no delta",
+    )
+
     director, rows, countdown_t, impact_t = _fly_drop()
     names = [row.name for row in rows]
     expected = [
@@ -1795,6 +1976,29 @@ def run_self_test():
         )
         _check("workbook event text", EVENT_ENTRY in events_xml and "T0" in events_xml, "T0 row")
         _check("sheet name length", len(SHEET_EVENTS) <= 31, str(len(SHEET_EVENTS)))
+        _check(
+            "immediate email",
+            sends_immediately(EVENT_ENTRY)
+            and not sends_immediately(EVENT_RETRO_OFF)
+            and not sends_immediately(EVENT_TOUCHDOWN),
+            "retro and touchdown deferred",
+        )
+        docx_fd, docx_path = tempfile.mkstemp(suffix=".docx")
+        os.close(docx_fd)
+        try:
+            write_events_docx(docx_path, book.event_snapshot())
+            with zipfile.ZipFile(docx_path) as zf:
+                document_xml = zf.read("word/document.xml").decode("utf-8")
+            _check(
+                "events document",
+                EVENT_ENTRY in document_xml and "Timestamp" in document_xml and "Delta_t_ms" not in document_xml,
+                "window columns",
+            )
+        finally:
+            try:
+                os.remove(docx_path)
+            except OSError:
+                pass
     finally:
         try:
             os.remove(path)
@@ -1818,7 +2022,7 @@ def parse_args():
     parser.add_argument("--bmp-interval", type=float, default=BMP_SAMPLE_INTERVAL_SEC)
     parser.add_argument("--calibrate", type=float, default=2.0)
     parser.add_argument("--duration", type=float, default=0.0,
-                        help="Seconds to log after T0. 0 keeps running until Ctrl+C.")
+                        help="Seconds to log after T0. 0 keeps running until Ctrl+C or Ctrl+Z.")
     parser.add_argument("--drop-height-ft", type=float, default=DROP_HEIGHT_FT)
     parser.add_argument("--outfile", default=WORKBOOK_NAME)
     parser.add_argument("--event-led", type=int, default=LED_EVENT_PIN)
@@ -1843,23 +2047,50 @@ def main():
     display = FlightDisplay(enabled=not args.no_window)
     mailer = Mailer(enabled=not args.no_email)
     workbook = FlightWorkbook(args.outfile)
+    stop = {"flag": False}
+
+    def _stop_on_ctrl_z(signum, frame):
+        stop["flag"] = True
+
+    if hasattr(signal, "SIGTSTP"):
+        try:
+            signal.signal(signal.SIGTSTP, _stop_on_ctrl_z)
+        except (ValueError, OSError):
+            pass
+    director = None
     try:
         mpu = open_mpu6050(args.mpu_address, args.bus)
         bmp = open_bmp280(args.bmp_address, args.sea_level)
-        run_logger(
+        director = run_logger(
             mpu, bmp, workbook, display, leds, mailer,
             args.calibrate, args.duration, args.bmp_interval,
             args.drop_height_ft * 0.3048,
+            stop,
         )
     finally:
+        docx_path = events_docx_path(args.outfile)
         try:
             workbook.save()
-            print("Saved flight log to '{}'.".format(args.outfile))
+            print("Saved flight log to '{}'.".format(os.path.abspath(args.outfile)))
             print("  tab 1: {}".format(SHEET_MAIN))
             print("  tab 2: {}".format(SHEET_EVENTS))
         except Exception as exc:
             print("WARNING: could not write the workbook ({}).".format(exc))
-        display.close()
+        try:
+            write_events_docx(docx_path, workbook.event_snapshot())
+            print("Saved critical-events document to '{}'.".format(docx_path))
+        except Exception as exc:
+            print("WARNING: could not write the Word document ({}).".format(exc))
+            docx_path = None
+        touchdown = None
+        if director is not None:
+            for record in director.records:
+                if record.name == EVENT_TOUCHDOWN:
+                    touchdown = record
+        if touchdown is not None:
+            print("Sending Touchdown Confirmed with the Word document and the Excel log.")
+            mailer.send_touchdown(touchdown, [docx_path, os.path.abspath(args.outfile)])
+        hold_views(display)
         leds.close()
         mailer.close()
 
