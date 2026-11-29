@@ -13,11 +13,11 @@ Wiring (BCM), matching the attached diagram:
   MPU-6050 and BMP280 share I2C bus 1
     3V3 -> Pin 1, GND -> Pin 6, SDA -> Pin 3 (GPIO2), SCL -> Pin 5 (GPIO3)
     MPU-6050 address 0x68, BMP280 address 0x76
-  LED 1 event (yellow)   GPIO 4  (Pin 7)  -> 330 ohm -> LED -> GND Pin 9
+  LED 1 event (red)      GPIO 4  (Pin 7)  -> 330 ohm -> LED -> GND Pin 9
   LED 2 countdown (green) GPIO 17 (Pin 11) -> 330 ohm -> LED -> GND Pin 9
   LED 3 fault (red)      GPIO 24 (Pin 18) -> 330 ohm -> LED -> GND Pin 9
 
-LED 1 is off except for a 5 ms solid pulse at each critical event.
+LED 1 is off except for a 200 ms solid pulse at each critical event.
 LED 2 is off, blinks from the moment the touchdown countdown appears
 (500 ms before predicted impact) until touchdown, then stays on.
 LED 3 is off, and stays on only while a pressure or temperature fault
@@ -93,8 +93,8 @@ PRINT_INTERVAL_SEC = 0.25
 LED_EVENT_PIN = 4
 LED_COUNTDOWN_PIN = 17
 LED_FAULT_PIN = 24
-EVENT_PULSE_S = 0.005
-COUNTDOWN_BLINK_S = 0.05
+EVENT_PULSE_S = 0.200
+COUNTDOWN_BLINK_S = 0.200
 
 ACCEL_RANGE_G = 8
 GYRO_RANGE_DPS = 2000
@@ -823,8 +823,9 @@ class EventDirector:
 class LedBank:
     """Event pulse, countdown blink-then-solid, and fault lamp.
 
-    The 5 ms event pulse runs on its own thread so the IMU loop is not
-    stalled and the on-time does not stretch to a full sample period.
+    The event pulse runs on its own thread so the IMU loop is not
+    stalled. 200 ms is long enough to see; 5 ms looked like the lamp
+    was never on.
     """
 
     def __init__(self, event_pin, countdown_pin, fault_pin, enabled=True):
@@ -853,6 +854,19 @@ class LedBank:
             for pin in (event_pin, countdown_pin, fault_pin):
                 GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
             self.gpio = GPIO
+            # Prove the two lamps that stay dark for most of the flight.
+            GPIO.output(event_pin, GPIO.HIGH)
+            GPIO.output(countdown_pin, GPIO.HIGH)
+            time.sleep(0.40)
+            GPIO.output(event_pin, GPIO.LOW)
+            GPIO.output(countdown_pin, GPIO.LOW)
+            print(
+                "LED check: GPIO {} (event) and GPIO {} (countdown) flashed. "
+                "Event lamp then pulses {:.0f} ms at each critical event. "
+                "Countdown lamp blinks before touchdown and stays on after it.".format(
+                    event_pin, countdown_pin, EVENT_PULSE_S * 1000.0
+                )
+            )
         except Exception as exc:
             print("WARNING: could not set up LEDs ({}). LEDs disabled.".format(exc))
 
@@ -1624,8 +1638,6 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
     next_bmp = t0
     next_print = t0
     next_ui = t0
-    countdown_led_on = False
-
     try:
         while True:
             if stop["flag"]:
@@ -1660,8 +1672,7 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
                 ))
                 display.start_countdown(now)
                 leds.set_countdown("blink", now)
-                countdown_led_on = True
-            if tick.touchdown_edge and countdown_led_on:
+            if tick.touchdown_edge:
                 leds.set_countdown("solid", now)
 
             leds.set_fault(tick.fault_on)
