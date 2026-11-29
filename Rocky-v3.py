@@ -18,8 +18,8 @@ Wiring (BCM), matching the attached diagram:
   LED 3 fault (red)      GPIO 24 (Pin 18) -> 330 ohm -> LED -> GND Pin 9
 
 LED 1 is off except for a 200 ms solid pulse at each critical event.
-LED 2 is off, blinks from the moment the touchdown countdown appears
-(500 ms before predicted impact) until touchdown, then stays on.
+LED 2 is off, then blinks 4 times during the 4 s landing counter
+and stays on once Touchdown Confirmed prints.
 LED 3 is off, and stays on only while a pressure or temperature fault
 is present.
 
@@ -27,8 +27,8 @@ Critical events, in order:
   Atmospheric Entry Initiated
   Peak Heat Flux (max. Q)
   Peak deceleration
-  Parachute Deployed
   Heatshield Jettisoned
+  Aerodynamic Decelerator (IAD) Inflated
   Back Shell Separated
   Retro Engines Ignited
   Terminal Velocity Attained
@@ -96,7 +96,6 @@ LED_EVENT_PIN = 4
 LED_COUNTDOWN_PIN = 17
 LED_FAULT_PIN = 24
 EVENT_PULSE_S = 0.200
-COUNTDOWN_BLINK_S = 0.200
 
 ACCEL_RANGE_G = 8
 GYRO_RANGE_DPS = 2000
@@ -116,10 +115,12 @@ MAX_DT = 0.20
 
 # Hand release onto a pillow. 0.4 m of free fall from rest is about 0.29 s.
 DROP_HEIGHT_M = 0.4
-COUNTDOWN_LEAD_S = 0.500
-COUNTDOWN_TOTAL_MS = 500
+COUNTDOWN_LEAD_S = 4.0
+COUNTDOWN_TOTAL_MS = 4000
 COUNTDOWN_STEP_MS = 100
-COUNTDOWN_HOLD_SEC = 1.0
+# Four on/off blinks across the landing counter, then solid at touchdown.
+COUNTDOWN_BLINKS = 4
+COUNTDOWN_BLINK_S = COUNTDOWN_LEAD_S / (2.0 * COUNTDOWN_BLINKS)
 
 # Touchdown and console IMPACT when world Z acceleration, gravity
 # removed, is <= this value. Free fall sits just above it, near -9.81.
@@ -152,8 +153,8 @@ T_PEAK_DECEL_DROP_S = 0.32
 
 # Timed callouts after peak deceleration. These demonstration intervals
 # keep EDL order. Touchdown Confirmed is held until the last of them.
-PARACHUTE_DELAY_S = 0.060
 HEATSHIELD_DELAY_S = 0.050
+IAD_DELAY_S = 0.050
 BACKSHELL_DELAY_S = 0.050
 RETRO_IGNITE_DELAY_S = 0.040
 TERMINAL_DELAY_S = 0.050
@@ -181,8 +182,8 @@ WINDOW_TITLE = "Critical Events & Fault Conditions"
 EVENT_ENTRY = "Atmospheric Entry Initiated"
 EVENT_HEAT = "Peak Heat Flux (max. Q)"
 EVENT_DECEL = "Peak deceleration"
-EVENT_CHUTE = "Parachute Deployed"
 EVENT_HEATSHIELD = "Heatshield Jettisoned"
+EVENT_IAD = "Aerodynamic Decelerator (IAD) Inflated"
 EVENT_BACKSHELL = "Back Shell Separated"
 EVENT_RETRO_ON = "Retro Engines Ignited"
 EVENT_TERMINAL = "Terminal Velocity Attained"
@@ -200,8 +201,8 @@ FAULT_TEMP_ACTION_1 = "Power down non-critical electronics completed"
 FAULT_TEMP_ACTION_2 = "Mass flow rate of coolant in Heat Exchanger Tubes increased."
 
 PRE_TOUCHDOWN_EVENTS = {
-    EVENT_CHUTE,
     EVENT_HEATSHIELD,
+    EVENT_IAD,
     EVENT_BACKSHELL,
     EVENT_RETRO_ON,
     EVENT_TERMINAL,
@@ -700,7 +701,7 @@ class EventDirector:
                 self.decel_done = True
                 self.phase = "PEAK DECEL"
                 tick.new_rows.append(self._emit(now, EVENT_DECEL, True))
-                self._schedule(now + PARACHUTE_DELAY_S, EVENT_CHUTE)
+                self._schedule(now + HEATSHIELD_DELAY_S, EVENT_HEATSHIELD)
         self._prev_speed = self.speed
 
     def _schedule(self, when, name):
@@ -708,8 +709,8 @@ class EventDirector:
 
     def _chain(self, when, name):
         nxt = {
-            EVENT_CHUTE: (HEATSHIELD_DELAY_S, EVENT_HEATSHIELD, "PARACHUTE"),
-            EVENT_HEATSHIELD: (BACKSHELL_DELAY_S, EVENT_BACKSHELL, "HEATSHIELD"),
+            EVENT_HEATSHIELD: (IAD_DELAY_S, EVENT_IAD, "HEATSHIELD"),
+            EVENT_IAD: (BACKSHELL_DELAY_S, EVENT_BACKSHELL, "IAD"),
             EVENT_BACKSHELL: (RETRO_IGNITE_DELAY_S, EVENT_RETRO_ON, "BACKSHELL"),
             EVENT_RETRO_ON: (TERMINAL_DELAY_S, EVENT_TERMINAL, "RETRO"),
             EVENT_TERMINAL: (LEGS_DELAY_S, EVENT_LEGS, "TERMINAL"),
@@ -748,7 +749,7 @@ class EventDirector:
         self.decel_done = True
         self.phase = "PEAK DECEL"
         tick.new_rows.append(self._emit(now, EVENT_DECEL, True))
-        self._schedule(now + PARACHUTE_DELAY_S, EVENT_CHUTE)
+        self._schedule(now + HEATSHIELD_DELAY_S, EVENT_HEATSHIELD)
 
     def _emit_touchdown(self, now, tick):
         if self.touchdown or not self.touchdown_pending or not self.sequence_done:
@@ -886,8 +887,10 @@ class LedBank:
             print(
                 "LED check: GPIO {} (event) and GPIO {} (countdown) flashed. "
                 "Event lamp then pulses {:.0f} ms at each critical event. "
-                "Countdown lamp blinks before touchdown and stays on after it.".format(
-                    event_pin, countdown_pin, EVENT_PULSE_S * 1000.0
+                "Countdown lamp blinks {} times in the {:.0f} s before touchdown "
+                "and stays on after it.".format(
+                    event_pin, countdown_pin, EVENT_PULSE_S * 1000.0,
+                    COUNTDOWN_BLINKS, COUNTDOWN_LEAD_S,
                 )
             )
         except Exception as exc:
@@ -979,7 +982,6 @@ class FlightDisplay:
         self.count_top = None
         self.count_label = None
         self.t_start = None
-        self.t_zero = None
         self.shown = None
         self._closed = False
         if not enabled:
@@ -1066,12 +1068,6 @@ class FlightDisplay:
             remaining = countdown_remaining_ms(now - self.t_start)
             if remaining != self.shown:
                 self._show_count(remaining)
-            if remaining == 0:
-                if self.t_zero is None:
-                    self.t_zero = now
-                elif now - self.t_zero >= COUNTDOWN_HOLD_SEC:
-                    self.count_top.withdraw()
-                    self.t_start = None
         except Exception:
             self.count_top = None
 
@@ -1523,9 +1519,9 @@ def publish(record, display, workbook, leds):
 def hold_views(display):
     """Leave the terminal and the critical-events window up after logging stops."""
     print("")
-    print("Logging has stopped. This console stays as it is,")
-    print("and the {} window stays open.".format(WINDOW_TITLE))
-    print("Close that window to exit.")
+    print("Logging has stopped. This console stays as it is.")
+    print("The {} window and the Landing Counter stay open.".format(WINDOW_TITLE))
+    print("Close the {} window to exit.".format(WINDOW_TITLE))
     root = display.root
     if root is None:
         try:
@@ -1619,8 +1615,8 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
     print("  Ballistic reference n_max at this gamma: {:.2f} g (Allen-Eggers, not the live trigger).".format(
         ballistic_peak_decel_g()
     ))
-    print("Drop height {:.2f} m ({:.0f} ft). Landing counter runs {:.0f} ms and ends at Touchdown Confirmed.".format(
-        drop_height_m, drop_height_m / 0.3048, COUNTDOWN_LEAD_S * 1000.0
+    print("Drop height {:.2f} m ({:.0f} ft). Landing counter runs {:.0f} s and ends at Touchdown Confirmed.".format(
+        drop_height_m, drop_height_m / 0.3048, COUNTDOWN_LEAD_S
     ))
     print("Touchdown and IMPACT when world Z acceleration, gravity removed, is <= {:+.1f} m/s^2.".format(TOUCHDOWN_AZ))
     print("Pressure fault if P > {:.2f} hPa. Temperature fault if T > {:.1f} C.".format(
@@ -1676,8 +1672,8 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
                     _send_touchdown_mail(workbook, mailer, record, director)
 
             if tick.start_countdown:
-                print("Landing counter open for {:.0f} ms until Touchdown Confirmed.".format(
-                    COUNTDOWN_LEAD_S * 1000.0
+                print("Landing counter open for {:.0f} s until Touchdown Confirmed.".format(
+                    COUNTDOWN_LEAD_S
                 ))
                 display.start_countdown(now)
                 leds.set_countdown("blink", now)
@@ -1746,7 +1742,7 @@ def _fly_drop():
     countdown_t = None
     dt = 0.005
     t = 0.0
-    while t < impact_t + 0.70:
+    while t < impact_t + COUNTDOWN_LEAD_S + 0.05:
         t += dt
         state = _synth_state(t, DROP_HEIGHT_M, impact_t)
         fresh = abs((t / dt) % 10) < 0.5
@@ -1817,9 +1813,14 @@ def run_self_test():
     _check("tgo 100 ms out", abs(tgo - lead) < 1e-6, "{:.3f} s".format(tgo))
     _check(
         "countdown steps",
-        [countdown_remaining_ms(x) for x in (0.0, 0.101, 0.201, 0.301, 0.401, 0.501)]
-        == [500, 400, 300, 200, 100, 0],
-        "500 to 0",
+        [countdown_remaining_ms(x) for x in (0.0, 1.001, 2.001, 3.001, 3.901, 4.001)]
+        == [4000, 3000, 2000, 1000, 100, 0],
+        "4000 to 0",
+    )
+    _check(
+        "countdown blinks",
+        COUNTDOWN_BLINKS == 4 and abs(COUNTDOWN_BLINK_S - 0.5) < 1e-9,
+        "{:.0f} blinks, {:.0f} ms on/off".format(COUNTDOWN_BLINKS, COUNTDOWN_BLINK_S * 1000.0),
     )
     _check(
         "motion still",
@@ -1889,7 +1890,7 @@ def run_self_test():
     director, rows, countdown_t, impact_t = _fly_drop()
     names = [row.name for row in rows]
     expected = [
-        EVENT_ENTRY, EVENT_HEAT, EVENT_DECEL, EVENT_CHUTE, EVENT_HEATSHIELD,
+        EVENT_ENTRY, EVENT_HEAT, EVENT_DECEL, EVENT_HEATSHIELD, EVENT_IAD,
         EVENT_BACKSHELL, EVENT_RETRO_ON, EVENT_TERMINAL, EVENT_LEGS,
         EVENT_TOUCHDOWN, EVENT_RETRO_OFF,
     ]
@@ -1903,9 +1904,15 @@ def run_self_test():
         "{:.3f} s".format(times[EVENT_DECEL]),
     )
     _check(
-        "chute delay",
-        abs((times[EVENT_CHUTE] - times[EVENT_DECEL]) - PARACHUTE_DELAY_S) < 0.02,
-        "{:.3f} s".format(times[EVENT_CHUTE] - times[EVENT_DECEL]),
+        "heatshield delay",
+        abs((times[EVENT_HEATSHIELD] - times[EVENT_DECEL]) - HEATSHIELD_DELAY_S) < 0.02,
+        "{:.3f} s".format(times[EVENT_HEATSHIELD] - times[EVENT_DECEL]),
+    )
+    _check(
+        "IAD after heatshield",
+        abs((times[EVENT_IAD] - times[EVENT_HEATSHIELD]) - IAD_DELAY_S) < 0.02
+        and times[EVENT_IAD] < times[EVENT_BACKSHELL],
+        "{:.3f} s".format(times[EVENT_IAD] - times[EVENT_HEATSHIELD]),
     )
     _check(
         "landing counter at impact",
@@ -1913,7 +1920,7 @@ def run_self_test():
         "opened {:.3f} impact {:.3f}".format(countdown_t or -1, impact_t),
     )
     _check(
-        "touchdown after 500 ms counter",
+        "touchdown after 4 s counter",
         countdown_t is not None
         and times[EVENT_LEGS] < times[EVENT_TOUCHDOWN]
         and abs((times[EVENT_TOUCHDOWN] - countdown_t) - COUNTDOWN_LEAD_S) < 0.04,
@@ -1934,12 +1941,12 @@ def run_self_test():
     caught["lin_pos"] = (0.0, 0.0, 0.0)
     early_names = []
     t_early = 0.0
-    for _ in range(200):
+    while t_early < COUNTDOWN_LEAD_S + 0.05:
         t_early += 0.005
         early_tick = early.update(t_early, caught, P_NOMINAL_HPA, T_NOMINAL_C, 0.0, False)
         early_names.extend(row.name for row in early_tick.new_rows)
     before_touchdown = (
-        EVENT_HEAT, EVENT_DECEL, EVENT_CHUTE, EVENT_HEATSHIELD,
+        EVENT_HEAT, EVENT_DECEL, EVENT_HEATSHIELD, EVENT_IAD,
         EVENT_BACKSHELL, EVENT_RETRO_ON, EVENT_TERMINAL, EVENT_LEGS,
     )
     _check(
@@ -2047,7 +2054,7 @@ def run_self_test():
             mailed_with_workbook(EVENT_ENTRY)
             and mailed_with_workbook(EVENT_TOUCHDOWN)
             and not mailed_with_workbook(EVENT_HEAT)
-            and not mailed_with_workbook(EVENT_CHUTE)
+            and not mailed_with_workbook(EVENT_IAD)
             and not mailed_with_workbook(EVENT_RETRO_OFF),
             "entry and touchdown only",
         )
