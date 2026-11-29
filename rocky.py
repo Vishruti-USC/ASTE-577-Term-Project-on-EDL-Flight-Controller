@@ -96,9 +96,11 @@ STATIONARY_ACCEL_TOL = 0.12 * GRAVITY
 STATIONARY_GYRO_TOL = math.radians(4.0)
 TILT_ACCEL_TOL = 0.25 * GRAVITY
 TILT_GYRO_TOL = math.radians(30.0)
-FREEFALL_SPECIFIC_FORCE = 0.30 * GRAVITY
+# 0.5 g is still far below a hand-held reading and tolerates the offset a
+# cheap MPU-6050 leaves during a real drop.
+FREEFALL_SPECIFIC_FORCE = 0.50 * GRAVITY
 ANG_ACC_WINDOW = 5
-MAX_DT = 0.05
+MAX_DT = 0.20
 
 # Two-storey release. 28 ft of free fall from rest is about 1.32 s.
 DROP_HEIGHT_FT = 28.0
@@ -480,17 +482,6 @@ class InertialEstimator:
         self._alpha_hist = []
 
     def update(self, specific_force, omega, timestamp):
-        if self.t_prev is None:
-            self.t_prev = timestamp
-            self.omega_prev = omega
-            return self._state(specific_force, omega, (0.0, 0.0, 0.0), False, True)
-
-        dt = timestamp - self.t_prev
-        if dt <= 0.0 or dt > MAX_DT:
-            self.t_prev = timestamp
-            self.omega_prev = omega
-            return self._state(specific_force, omega, (0.0, 0.0, 0.0), False, False)
-
         f_mag = vnorm(specific_force)
         w_mag = vnorm(omega)
         freefall = f_mag < FREEFALL_SPECIFIC_FORCE
@@ -498,6 +489,19 @@ class InertialEstimator:
             abs(f_mag - self.gravity) < STATIONARY_ACCEL_TOL
             and w_mag < STATIONARY_GYRO_TOL
         )
+        if self.t_prev is None:
+            self.t_prev = timestamp
+            self.omega_prev = omega
+            return self._state(specific_force, omega, (0.0, 0.0, 0.0), freefall, True)
+
+        dt = timestamp - self.t_prev
+        # A late sample must not be called "not falling". The events window
+        # often makes the loop slower than 50 ms, and that was keeping the
+        # phase at HOLD after release. Skip only the integration.
+        if dt <= 0.0 or dt > MAX_DT:
+            self.t_prev = timestamp
+            self.omega_prev = omega
+            return self._state(specific_force, omega, (0.0, 0.0, 0.0), freefall, stationary)
         tilt_ok = (
             abs(f_mag - self.gravity) < TILT_ACCEL_TOL
             and w_mag < TILT_GYRO_TOL
@@ -637,7 +641,7 @@ class EventDirector:
         if state["freefall"]:
             self._ff_count += 1
         else:
-            self._ff_count = 0
+            self._ff_count = max(0, self._ff_count - 1)
         if self._ff_count >= FREEFALL_ARM_SAMPLES:
             self.fall_latched = True
             if self.phase == "HOLD":
@@ -1313,9 +1317,10 @@ def format_telemetry(t, state, bmp_data, tick):
         motion = "STILL"
     else:
         motion = "MOVING"
+    f_mag = vnorm(state["specific_force"])
     tgo = "n/a" if tick.tgo is None else "{:.3f} s".format(tick.tgo)
     return (
-        "t={:7.3f} s  [{} | {}]\n"
+        "t={:7.3f} s  [{} | {}]  |f|={:5.2f} m/s^2\n"
         "  lin acc   m/s^2    {:+9.3f} {:+9.3f} {:+9.3f}\n"
         "  lin vel   m/s      {:+9.3f} {:+9.3f} {:+9.3f}\n"
         "  lin disp  m        {:+9.3f} {:+9.3f} {:+9.3f}\n"
@@ -1323,7 +1328,7 @@ def format_telemetry(t, state, bmp_data, tick):
         "  bmp280             P={:7.2f} hPa | T={:5.2f} C | rel {:+6.2f} m\n"
         "  entry              V={:7.1f} m/s | q={:9.1f} W/m^2 | n={:5.3f} | tgo {}"
     ).format(
-        t, motion, tick.phase,
+        t, motion, tick.phase, f_mag,
         a[0], a[1], a[2],
         v[0], v[1], v[2],
         p[0], p[1], p[2],
@@ -1436,6 +1441,7 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
 
     next_bmp = t0
     next_print = t0
+    next_ui = t0
     countdown_led_on = False
 
     try:
@@ -1474,7 +1480,9 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
             leds.set_fault(tick.fault_on)
             leds.update(now)
             display.update_countdown(now)
-            display.pump()
+            if tick.new_rows or now >= next_ui:
+                display.pump()
+                next_ui = now + 0.05
 
             shown = now >= next_print
             workbook.add_main(main_row(elapsed, state, bmp_data, tick, shown))
@@ -1560,6 +1568,11 @@ def run_self_test():
         abs(state["lin_pos"][2] + 0.5 * g * fall_t * fall_t) < 1e-6,
         "pz={:.5f}".format(state["lin_pos"][2]),
     )
+    late = InertialEstimator()
+    late.align((0.0, 0.0, g))
+    late.update((0.0, 0.0, g), (0.0, 0.0, 0.0), 0.0)
+    late_state = late.update((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.40)
+    _check("late sample still freefall", late_state["freefall"], "dt skipped, flag kept")
 
     _check("heat speed ratio", abs(V_PEAK_HEAT / VE_MPS - 0.816) < 1e-12, "{:.3f} Ve".format(V_PEAK_HEAT / VE_MPS))
     _check("n_max", abs(n_max_lifting() - 1.0) < 1e-12, "{:.3f}".format(n_max_lifting()))
