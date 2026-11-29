@@ -73,3 +73,9 @@ git pull
 
 %% Run Flight Controller Script
 python3 EDL_Flight_Computer_Mars.py
+
+%% To Establish Connection to Send/Recieve over Email
+nano ~/.bashrc
+source ~/.bashrc
+python3 -c "import os; print(len(os.environ['EDL_SMTP_PASS'].replace(' ',' ')))"
+%% If it prints '16' it means password is operational
