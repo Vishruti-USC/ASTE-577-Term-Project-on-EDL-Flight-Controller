@@ -36,8 +36,8 @@ Critical events, in order:
   Touchdown Confirmed
   Retro Engines Shut Down
 
-Touchdown Confirmed is world-frame +Z linear acceleration (gravity
-removed) reaching 10 m/s^2, and only after free fall has been seen.
+Touchdown Confirmed fires when world-frame +Z acceleration with gravity
+removed is greater than or equal to 10 m/s^2.
 Retro Engines Shut Down follows 10 ms later.
 
 The workbook "EDL Flight Computer data.xlsx" has two worksheets because a
@@ -63,6 +63,8 @@ import math
 import os
 import queue
 import smtplib
+import socket
+import ssl
 import threading
 import time
 import zipfile
@@ -110,9 +112,11 @@ COUNTDOWN_TOTAL_MS = 100
 COUNTDOWN_STEP_MS = 20
 COUNTDOWN_HOLD_SEC = 1.0
 
-# Touchdown is an upward acceleration of 10 m/s^2 in the world frame.
+# Touchdown when world +Z acceleration, gravity removed, is >= this value.
 TOUCHDOWN_AZ = 10.0
-TOUCHDOWN_MIN_FALL_M = 1.0
+# Console "STILL" is world +Z acceleration, gravity removed, near zero.
+# Rotation does not change this word.
+STILL_AZ_MPS2 = 1.0
 RETRO_SHUTDOWN_DELAY_S = 0.010
 FREEFALL_ARM_SAMPLES = 3
 
@@ -151,7 +155,7 @@ LEGS_DELAY_S = 0.040
 P_NOMINAL_HPA = 959.77
 P_FAULT_DELTA_HPA = 2.0
 T_NOMINAL_C = 22.0
-T_FAULT_DELTA_C = 2.0
+T_FAULT_DELTA_C = 3.0
 FAULT_CONFIRM_SAMPLES = 2
 FAULT_RESPONSE_DELAY_S = 1.0
 
@@ -700,11 +704,8 @@ class EventDirector:
             self._schedule(when + delay, follower)
 
     def _touchdown(self, now, state, tick):
-        if self.touchdown or not self.fall_latched:
-            return
-        if self.distance_m < TOUCHDOWN_MIN_FALL_M:
-            return
-        if state["lin_acc"][2] < TOUCHDOWN_AZ:
+        # az is world +Z acceleration with gravity removed.
+        if self.touchdown or state["lin_acc"][2] < TOUCHDOWN_AZ:
             return
         self.touchdown = True
         self.phase = "TOUCHDOWN"
@@ -740,7 +741,7 @@ class EventDirector:
         if pressure_hpa is None or temp_c is None:
             return
         p_over = pressure_hpa > P_NOMINAL_HPA + P_FAULT_DELTA_HPA
-        t_over = temp_c > T_NOMINAL_C + T_FAULT_DELTA_C
+        t_over = temp_c >= T_NOMINAL_C + T_FAULT_DELTA_C
         self._p_hi, self._p_lo, p_rise, p_clear = self._level(
             p_over, self._p_hi, self._p_lo, self.pressure_fault
         )
@@ -1152,6 +1153,41 @@ class FlightWorkbook:
 # ---------------------------------------------------------------------------
 # Email
 # ---------------------------------------------------------------------------
+def gmail_app_password():
+    """App passwords are 16 letters. Google prints them in four groups."""
+    raw = os.environ.get("EDL_SMTP_PASS", "")
+    return raw.strip().strip("'\"").replace(" ", "")
+
+
+class _SMTP4(smtplib.SMTP):
+    """Gmail SMTP over IPv4. A Pi often loses the IPv6 route and Gmail hangs up."""
+
+    def _get_socket(self, host, port, timeout):
+        return _connect_ipv4(host, port, timeout)
+
+
+class _SMTP4SSL(smtplib.SMTP_SSL):
+    def _get_socket(self, host, port, timeout):
+        raw = _connect_ipv4(host, port, timeout)
+        context = self.context or ssl.create_default_context()
+        return context.wrap_socket(raw, server_hostname=host)
+
+
+def _connect_ipv4(host, port, timeout):
+    records = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    error = None
+    for family, socktype, proto, _canon, address in records:
+        sock = socket.socket(family, socktype, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(address)
+            return sock
+        except OSError as exc:
+            error = exc
+            sock.close()
+    raise error or OSError("no IPv4 address for {}".format(host))
+
+
 class Mailer:
     """Send each critical event without blocking the IMU loop."""
 
@@ -1162,13 +1198,19 @@ class Mailer:
         self._warned = False
         if not enabled:
             return
-        if not os.environ.get("EDL_SMTP_PASS"):
+        password = gmail_app_password()
+        if not password:
             print(
                 "Email is not configured (missing EDL_SMTP_PASS). Each critical event is "
                 "still shown and logged. Set EDL_SMTP_PASS to the Gmail app password for "
                 "{} so messages are sent from that account to itself.".format(MAIL_TO)
             )
             return
+        if len(password) != 16:
+            print(
+                "WARNING: EDL_SMTP_PASS is {} characters. A Gmail app password is 16 "
+                "letters with the spaces removed.".format(len(password))
+            )
         self.enabled = True
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
@@ -1190,7 +1232,7 @@ class Mailer:
                     print("WARNING: event email failed ({}). Later events still log.".format(exc))
 
     def _send(self, record):
-        password = os.environ["EDL_SMTP_PASS"]
+        password = gmail_app_password()
         message = EmailMessage()
         message["Subject"] = "EDL critical event: {}".format(record.name)
         message["From"] = MAIL_TO
@@ -1200,12 +1242,26 @@ class Mailer:
                 stamp=record.stamp, name=record.name, dt=record.dt_ms
             )
         )
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=8) as smtp:
-            smtp.ehlo()
-            smtp.starttls()
-            smtp.ehlo()
-            smtp.login(MAIL_TO, password)
-            smtp.send_message(message)
+        context = ssl.create_default_context()
+        errors = []
+        try:
+            with _SMTP4(SMTP_HOST, SMTP_PORT, timeout=20) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=context)
+                smtp.ehlo()
+                smtp.login(MAIL_TO, password)
+                smtp.send_message(message)
+            return
+        except Exception as exc:
+            errors.append("port 587: {}".format(exc))
+        try:
+            with _SMTP4SSL(SMTP_HOST, 465, timeout=20, context=context) as smtp:
+                smtp.login(MAIL_TO, password)
+                smtp.send_message(message)
+            return
+        except Exception as exc:
+            errors.append("port 465: {}".format(exc))
+        raise RuntimeError("; ".join(errors))
 
     def close(self):
         if not self.enabled or self._thread is None:
@@ -1308,19 +1364,30 @@ def read_bmp280(bmp, baseline_alt_m=0.0):
 # ---------------------------------------------------------------------------
 # Console, calibration, logging loop
 # ---------------------------------------------------------------------------
+def console_motion(az):
+    """First word on the time row.
+
+    az is world-frame +Z acceleration with gravity removed.
+    STILL is near zero on that axis, whether or not the package is rotating.
+    MOVING covers free fall, where az is about -9.81, and any other az
+    whose size is above the still band and below 10 m/s^2.
+    IMPACT is az >= 10 m/s^2.
+    """
+    if az >= TOUCHDOWN_AZ:
+        return "IMPACT"
+    if abs(az) <= STILL_AZ_MPS2:
+        return "STILL"
+    return "MOVING"
+
+
 def format_telemetry(t, state, bmp_data, tick):
     a, v, p = state["lin_acc"], state["lin_vel"], state["lin_pos"]
     ang = state["ang_disp"]
-    if state["freefall"]:
-        motion = "FREE FALL"
-    elif state["stationary"]:
-        motion = "STILL"
-    else:
-        motion = "MOVING"
-    f_mag = vnorm(state["specific_force"])
+    motion = console_motion(a[2])
     tgo = "n/a" if tick.tgo is None else "{:.3f} s".format(tick.tgo)
     return (
-        "t={:7.3f} s  [{} | {}]  |f|={:5.2f} m/s^2\n"
+        "t={:7.3f} s  [{} | {}]\n"
+        "  {:<19}{:>9} {:>9} {:>9}\n"
         "  lin acc   m/s^2    {:+9.3f} {:+9.3f} {:+9.3f}\n"
         "  lin vel   m/s      {:+9.3f} {:+9.3f} {:+9.3f}\n"
         "  lin disp  m        {:+9.3f} {:+9.3f} {:+9.3f}\n"
@@ -1328,7 +1395,8 @@ def format_telemetry(t, state, bmp_data, tick):
         "  bmp280             P={:7.2f} hPa | T={:5.2f} C | rel {:+6.2f} m\n"
         "  entry              V={:7.1f} m/s | q={:9.1f} W/m^2 | n={:5.3f} | tgo {}"
     ).format(
-        t, motion, tick.phase, f_mag,
+        t, motion, tick.phase,
+        "Axes", "x", "y", "z",
         a[0], a[1], a[2],
         v[0], v[1], v[2],
         p[0], p[1], p[2],
@@ -1428,8 +1496,8 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
     print("Drop height {:.2f} m ({:.0f} ft). Countdown opens {:.0f} ms before predicted impact.".format(
         drop_height_m, drop_height_m / 0.3048, COUNTDOWN_LEAD_S * 1000.0
     ))
-    print("Touchdown when world +Z linear acceleration reaches {:+.1f} m/s^2.".format(TOUCHDOWN_AZ))
-    print("Pressure fault if P > {:.2f} hPa. Temperature fault if T > {:.1f} C.".format(
+    print("Touchdown when world +Z acceleration, gravity removed, is >= {:+.1f} m/s^2.".format(TOUCHDOWN_AZ))
+    print("Pressure fault if P > {:.2f} hPa. Temperature fault if T >= {:.1f} C.".format(
         P_NOMINAL_HPA + P_FAULT_DELTA_HPA, T_NOMINAL_C + T_FAULT_DELTA_C
     ))
     print("Release the package when the critical-events window shows T0.\n")
@@ -1611,6 +1679,18 @@ def run_self_test():
         [countdown_remaining_ms(x) for x in (0.0, 0.021, 0.041, 0.061, 0.081, 0.101)]
         == [100, 80, 60, 40, 20, 0],
         "100 to 0",
+    )
+    _check(
+        "motion still",
+        console_motion(0.0) == "STILL" and console_motion(-0.8) == "STILL",
+        "near zero az",
+    )
+    _check("motion freefall", console_motion(-GRAVITY) == "MOVING", "{:.2f}".format(-GRAVITY))
+    _check("motion below impact", console_motion(9.9) == "MOVING", "9.9")
+    _check(
+        "motion impact",
+        console_motion(10.0) == "IMPACT" and console_motion(25.0) == "IMPACT",
+        "az >= 10",
     )
     _check("stamp T0", format_stamp(0.0) == "T0", format_stamp(0.0))
     _check("stamp delta", format_stamp(0.2104) == "T0 + 210 ms", format_stamp(0.2104))
