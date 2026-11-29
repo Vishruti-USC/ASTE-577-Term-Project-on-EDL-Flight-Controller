@@ -36,8 +36,10 @@ Critical events, in order:
   Touchdown Confirmed
   Retro Engines Shut Down
 
-Touchdown Confirmed fires when world-frame +Z acceleration with gravity
-removed is greater than or equal to 10 m/s^2.
+Touchdown Confirmed fires when world-frame Z acceleration (measured
+acceleration minus gravitational acceleration) is <= -10 m/s^2.
+The console word IMPACT uses that same threshold and covers free fall
+once the Z reading reaches it.
 Retro Engines Shut Down follows 10 ms later.
 
 The workbook "EDL Flight Computer data.xlsx" has two worksheets because a
@@ -63,7 +65,6 @@ import math
 import os
 import queue
 import smtplib
-import socket
 import ssl
 import threading
 import time
@@ -112,8 +113,9 @@ COUNTDOWN_TOTAL_MS = 100
 COUNTDOWN_STEP_MS = 20
 COUNTDOWN_HOLD_SEC = 1.0
 
-# Touchdown when world +Z acceleration, gravity removed, is >= this value.
-TOUCHDOWN_AZ = 10.0
+# Touchdown and console IMPACT when world Z acceleration, gravity
+# removed, is <= this value. Free fall sits just above it, near -9.81.
+TOUCHDOWN_AZ = -10.0
 # Console "STILL" is world +Z acceleration, gravity removed, near zero.
 # Rotation does not change this word.
 STILL_AZ_MPS2 = 1.0
@@ -704,8 +706,8 @@ class EventDirector:
             self._schedule(when + delay, follower)
 
     def _touchdown(self, now, state, tick):
-        # az is world +Z acceleration with gravity removed.
-        if self.touchdown or state["lin_acc"][2] < TOUCHDOWN_AZ:
+        # az is world Z acceleration minus gravitational acceleration.
+        if self.touchdown or state["lin_acc"][2] > TOUCHDOWN_AZ:
             return
         self.touchdown = True
         self.phase = "TOUCHDOWN"
@@ -1159,35 +1161,6 @@ def gmail_app_password():
     return raw.strip().strip("'\"").replace(" ", "")
 
 
-class _SMTP4(smtplib.SMTP):
-    """Gmail SMTP over IPv4. A Pi often loses the IPv6 route and Gmail hangs up."""
-
-    def _get_socket(self, host, port, timeout):
-        return _connect_ipv4(host, port, timeout)
-
-
-class _SMTP4SSL(smtplib.SMTP_SSL):
-    def _get_socket(self, host, port, timeout):
-        raw = _connect_ipv4(host, port, timeout)
-        context = self.context or ssl.create_default_context()
-        return context.wrap_socket(raw, server_hostname=host)
-
-
-def _connect_ipv4(host, port, timeout):
-    records = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
-    error = None
-    for family, socktype, proto, _canon, address in records:
-        sock = socket.socket(family, socktype, proto)
-        sock.settimeout(timeout)
-        try:
-            sock.connect(address)
-            return sock
-        except OSError as exc:
-            error = exc
-            sock.close()
-    raise error or OSError("no IPv4 address for {}".format(host))
-
-
 class Mailer:
     """Send each critical event without blocking the IMU loop."""
 
@@ -1230,6 +1203,12 @@ class Mailer:
                 if not self._warned:
                     self._warned = True
                     print("WARNING: event email failed ({}). Later events still log.".format(exc))
+                    if "unexpectedly closed" in str(exc):
+                        print(
+                            "Gmail closed the connection before login. A campus or guest "
+                            "network often blocks ports 587 and 465. Connect the Pi to a "
+                            "phone hotspot and run the script again. The flight log is still saved."
+                        )
 
     def _send(self, record):
         password = gmail_app_password()
@@ -1244,18 +1223,23 @@ class Mailer:
         )
         context = ssl.create_default_context()
         errors = []
+        # The Pi hostname often makes Gmail drop the session during EHLO.
+        # "localhost" is a name Gmail accepts.
         try:
-            with _SMTP4(SMTP_HOST, SMTP_PORT, timeout=20) as smtp:
-                smtp.ehlo()
+            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20, local_hostname="localhost") as smtp:
+                smtp.ehlo("localhost")
                 smtp.starttls(context=context)
-                smtp.ehlo()
+                smtp.ehlo("localhost")
                 smtp.login(MAIL_TO, password)
                 smtp.send_message(message)
             return
         except Exception as exc:
             errors.append("port 587: {}".format(exc))
         try:
-            with _SMTP4SSL(SMTP_HOST, 465, timeout=20, context=context) as smtp:
+            with smtplib.SMTP_SSL(
+                SMTP_HOST, 465, timeout=20, context=context, local_hostname="localhost"
+            ) as smtp:
+                smtp.ehlo("localhost")
                 smtp.login(MAIL_TO, password)
                 smtp.send_message(message)
             return
@@ -1367,13 +1351,13 @@ def read_bmp280(bmp, baseline_alt_m=0.0):
 def console_motion(az):
     """First word on the time row.
 
-    az is world-frame +Z acceleration with gravity removed.
+    az is world-frame Z acceleration with gravity removed.
     STILL is near zero on that axis, whether or not the package is rotating.
-    MOVING covers free fall, where az is about -9.81, and any other az
-    whose size is above the still band and below 10 m/s^2.
-    IMPACT is az >= 10 m/s^2.
+    MOVING is every other reading above -10 m/s^2, including free fall
+    near -9.81 m/s^2 and any positive acceleration.
+    IMPACT accounts for free fall once az is <= -10 m/s^2.
     """
-    if az >= TOUCHDOWN_AZ:
+    if az <= TOUCHDOWN_AZ:
         return "IMPACT"
     if abs(az) <= STILL_AZ_MPS2:
         return "STILL"
@@ -1496,7 +1480,7 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
     print("Drop height {:.2f} m ({:.0f} ft). Countdown opens {:.0f} ms before predicted impact.".format(
         drop_height_m, drop_height_m / 0.3048, COUNTDOWN_LEAD_S * 1000.0
     ))
-    print("Touchdown when world +Z acceleration, gravity removed, is >= {:+.1f} m/s^2.".format(TOUCHDOWN_AZ))
+    print("Touchdown and IMPACT when world Z acceleration, gravity removed, is <= {:+.1f} m/s^2.".format(TOUCHDOWN_AZ))
     print("Pressure fault if P > {:.2f} hPa. Temperature fault if T >= {:.1f} C.".format(
         P_NOMINAL_HPA + P_FAULT_DELTA_HPA, T_NOMINAL_C + T_FAULT_DELTA_C
     ))
@@ -1574,7 +1558,7 @@ def _check(name, ok, detail):
 
 
 def _synth_state(t, drop_height, impact_t):
-    """Ideal free fall from rest, then a +Z impact above 10 m/s^2."""
+    """Ideal free fall from rest, then a +Z reading at or below -10 m/s^2."""
     if t < impact_t:
         z = -0.5 * GRAVITY * t * t
         vz = -GRAVITY * t
@@ -1584,7 +1568,7 @@ def _synth_state(t, drop_height, impact_t):
     else:
         z = -drop_height
         vz = 0.0
-        az = 25.0
+        az = -25.0
         freefall = False
         specific = (0.0, 0.0, GRAVITY + az)
     return {
@@ -1686,11 +1670,11 @@ def run_self_test():
         "near zero az",
     )
     _check("motion freefall", console_motion(-GRAVITY) == "MOVING", "{:.2f}".format(-GRAVITY))
-    _check("motion below impact", console_motion(9.9) == "MOVING", "9.9")
+    _check("motion below impact", console_motion(-9.9) == "MOVING" and console_motion(10.0) == "MOVING", "-9.9 and +10")
     _check(
         "motion impact",
-        console_motion(10.0) == "IMPACT" and console_motion(25.0) == "IMPACT",
-        "az >= 10",
+        console_motion(-10.0) == "IMPACT" and console_motion(-25.0) == "IMPACT",
+        "az <= -10",
     )
     _check("stamp T0", format_stamp(0.0) == "T0", format_stamp(0.0))
     _check("stamp delta", format_stamp(0.2104) == "T0 + 210 ms", format_stamp(0.2104))
