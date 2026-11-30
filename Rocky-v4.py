@@ -319,10 +319,15 @@ def time_to_touchdown(z, vz, az, ground_z):
 
 
 def format_stamp(dt_s):
-    """T0 at the opening row, otherwise T0 + delta_t in milliseconds."""
+    """T0 at the opening row, otherwise T0 + delta_t in seconds."""
     if dt_s < 5e-4:
         return "T0"
-    return "T0 + {} ms".format(int(round(dt_s * 1000.0)))
+    return "T0 + {:.3f} s".format(dt_s)
+
+
+def format_countdown(remaining_ms):
+    """Landing-counter readout in seconds, to the 0.1 s step."""
+    return "{:.1f} s".format(remaining_ms / 1000.0)
 
 
 def countdown_remaining_ms(elapsed_s, total_ms=COUNTDOWN_TOTAL_MS, step_ms=COUNTDOWN_STEP_MS):
@@ -1013,7 +1018,7 @@ class FlightDisplay:
             top.geometry("380x200+{}+40".format(max(20, sw - 420)))
             top.attributes("-topmost", True)
             label = tk.Label(
-                top, text="{} ms".format(COUNTDOWN_TOTAL_MS),
+                top, text=format_countdown(COUNTDOWN_TOTAL_MS),
                 fg="red", bg="black", font=("TkFixedFont", 48, "bold"),
             )
             label.pack(expand=True, fill="both")
@@ -1058,7 +1063,7 @@ class FlightDisplay:
             self.count_top = None
 
     def _show_count(self, remaining):
-        self.count_label.config(text="{} ms".format(remaining))
+        self.count_label.config(text=format_countdown(remaining))
         self.shown = remaining
 
     def update_countdown(self, now):
@@ -1840,6 +1845,13 @@ def run_self_test():
         "10000 to 0",
     )
     _check(
+        "countdown readout",
+        format_countdown(10000) == "10.0 s"
+        and format_countdown(9900) == "9.9 s"
+        and format_countdown(0) == "0.0 s",
+        format_countdown(10000),
+    )
+    _check(
         "countdown blinks",
         COUNTDOWN_BLINKS == 10 and abs(COUNTDOWN_BLINK_S - 0.5) < 1e-9,
         "{:.0f} blinks, {:.0f} ms on/off".format(COUNTDOWN_BLINKS, COUNTDOWN_BLINK_S * 1000.0),
@@ -1859,7 +1871,7 @@ def run_self_test():
         "az < -10",
     )
     _check("stamp T0", format_stamp(0.0) == "T0", format_stamp(0.0))
-    _check("stamp delta", format_stamp(0.2104) == "T0 + 210 ms", format_stamp(0.2104))
+    _check("stamp delta", format_stamp(0.2104) == "T0 + 0.210 s", format_stamp(0.2104))
 
     held = _synth_state(0.0, DROP_HEIGHT_M, 1.0)
     held["lin_acc"] = (-0.028, 0.016, -0.030)
@@ -1884,7 +1896,7 @@ def run_self_test():
     other_mail = email_body(Record(0.2104, EVENT_HEAT, True, 0.0))
     _check(
         "other email",
-        other_mail == "Timestamp: T0 + 210 ms\nEvent: Peak Heat Flux (max. Q)\n"
+        other_mail == "Timestamp: T0 + 0.210 s\nEvent: Peak Heat Flux (max. Q)\n"
         and "lin acc" not in other_mail,
         "timestamp and event only",
     )
@@ -2096,8 +2108,8 @@ def run_self_test():
             "post landing email",
             post.subject == POST_LANDING_SUBJECT
             and post_mail.startswith(
-                "Timestamp: T0 + 300 ms\nEvent: Retro Engines Shut Down\n"
-                "Timestamp: T0 + 10000 ms\nEvent: 10 seconds Countdown timer completed\n"
+                "Timestamp: T0 + 0.300 s\nEvent: Retro Engines Shut Down\n"
+                "Timestamp: T0 + 10.000 s\nEvent: 10 seconds Countdown timer completed\n"
             )
             and "Axes" in post_mail
             and "lin acc" in post_mail
