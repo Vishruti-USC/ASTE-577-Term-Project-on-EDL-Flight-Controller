@@ -20,8 +20,7 @@ Wiring (BCM), matching the attached diagram:
 LED 1 is off except for a 200 ms solid pulse at each critical event.
 LED 2 stays off until Touchdown Confirmed. It then blinks 10 times
 during the 10 s landing counter and stays on after that counter.
-LED 3 is off, and stays on only while a pressure or temperature fault
-is present.
+LED 3 is off, and stays on only while a temperature fault is present.
 
 Critical events, in order:
   Atmospheric Entry Initiated
@@ -61,9 +60,9 @@ Gmail app password before starting:
   EDL_SMTP_PASS   a Gmail app password for vishrutigaems@gmail.com
 
 Run on the Pi after calibration, then release the package:
-  python3 Project_MOLE_Flight_Com.py
+  python3 sensorx2xLEDx10accelxlandingxtimer.py
 Offline check, no hardware:
-  python3 Project_MOLE_Flight_Com.py --self-test
+  python3 sensorx2xLEDx10accelxlandingxtimer.py --self-test
 """
 
 import argparse
@@ -159,11 +158,8 @@ RETRO_IGNITE_DELAY_S = 0.040
 TERMINAL_DELAY_S = 0.050
 LEGS_DELAY_S = 0.040
 
-# Faults are absolute thresholds on the BMP280, not a shift from the
-# calibration reading. Squeezing the sensor raises pressure. Hot air
-# raises temperature. The red LED follows the live measurement.
-P_NOMINAL_HPA = 959.77
-P_FAULT_DELTA_HPA = 2.0
+# The temperature fault is an absolute threshold on the BMP280.
+# Hot air raises temperature. The red LED follows the live measurement.
 T_NOMINAL_C = 22.0
 T_FAULT_C = 55.0
 FAULT_CONFIRM_SAMPLES = 2
@@ -192,12 +188,8 @@ EVENT_RETRO_OFF = "Retro Engines Shut Down"
 EVENT_POST_LANDING = "10 seconds Countdown timer completed"
 POST_LANDING_SUBJECT = "Post Landing Confirmation: 10 Seconds Time Counter Completed"
 
-FAULT_PRESSURE = "Fault detected! Pressure Overshoot"
 FAULT_TEMP = "Fault detected! Temperature Overshoot"
 FAULT_RESPONSE = "Initiate Fault Response"
-FAULT_PRESSURE_ACTION = (
-    "Reducing propellant mass flow rates to reduce the Engine Chamber Pressure"
-)
 FAULT_TEMP_ACTION_1 = "Power down non-critical electronics completed"
 FAULT_TEMP_ACTION_2 = "Mass flow rate of coolant in Heat Exchanger Tubes increased."
 
@@ -627,10 +619,7 @@ class EventDirector:
         self.countdown_started = False
         self._tgo_hits = 0
         self.phase = "HOLD"
-        self.pressure_fault = False
         self.temp_fault = False
-        self._p_hi = 0
-        self._p_lo = 0
         self._t_hi = 0
         self._t_lo = 0
 
@@ -656,8 +645,8 @@ class EventDirector:
         self._emit_touchdown(now, tick)
         self._finish_countdown(now, tick)
         if bmp_fresh:
-            self._faults(now, pressure_hpa, temp_c, tick)
-        tick.fault_on = self.pressure_fault or self.temp_fault
+            self._faults(now, temp_c, tick)
+        tick.fault_on = self.temp_fault
         tick.tgo = self._tgo(state)
         return tick
 
@@ -780,26 +769,13 @@ class EventDirector:
             self.ground_z,
         )
 
-    def _faults(self, now, pressure_hpa, temp_c, tick):
-        if pressure_hpa is None or temp_c is None:
+    def _faults(self, now, temp_c, tick):
+        if temp_c is None:
             return
-        p_over = pressure_hpa > P_NOMINAL_HPA + P_FAULT_DELTA_HPA
         t_over = temp_c > T_FAULT_C
-        self._p_hi, self._p_lo, p_rise, p_clear = self._level(
-            p_over, self._p_hi, self._p_lo, self.pressure_fault
-        )
         self._t_hi, self._t_lo, t_rise, t_clear = self._level(
             t_over, self._t_hi, self._t_lo, self.temp_fault
         )
-        if p_rise:
-            self.pressure_fault = True
-            tick.new_rows.append(self._emit(now, FAULT_PRESSURE, False))
-            self._schedule_fault(now + FAULT_RESPONSE_DELAY_S, (
-                FAULT_RESPONSE,
-                FAULT_PRESSURE_ACTION,
-            ))
-        elif p_clear:
-            self.pressure_fault = False
         if t_rise:
             self.temp_fault = True
             tick.new_rows.append(self._emit(now, FAULT_TEMP, False))
@@ -1642,9 +1618,7 @@ def run_logger(mpu, bmp, workbook, display, leds, mailer, calibrate_s, duration,
         drop_height_m, drop_height_m / 0.3048, COUNTDOWN_LEAD_S
     ))
     print("Touchdown and IMPACT when Z acceleration, gravity removed, is < {:+.1f} m/s^2.".format(TOUCHDOWN_AZ))
-    print("Pressure fault if P > {:.2f} hPa. Temperature fault if T > {:.1f} C.".format(
-        P_NOMINAL_HPA + P_FAULT_DELTA_HPA, T_FAULT_C
-    ))
+    print("Temperature fault if T > {:.1f} C.".format(T_FAULT_C))
     print("Release the package when the critical-events window shows T0.\n")
 
     t0 = time.perf_counter()
@@ -1771,7 +1745,7 @@ def _fly_drop():
         t += dt
         state = _synth_state(t, DROP_HEIGHT_M, impact_t)
         fresh = abs((t / dt) % 10) < 0.5
-        tick = director.update(t, state, P_NOMINAL_HPA, T_NOMINAL_C, state["lin_pos"][2], fresh)
+        tick = director.update(t, state, 959.77, T_NOMINAL_C, state["lin_pos"][2], fresh)
         collected.extend(tick.new_rows)
         if tick.start_countdown and countdown_t is None:
             countdown_t = t
@@ -1986,7 +1960,7 @@ def run_self_test():
     t_early = 0.0
     while t_early < COUNTDOWN_LEAD_S + 0.05:
         t_early += 0.005
-        early_tick = early.update(t_early, caught, P_NOMINAL_HPA, T_NOMINAL_C, 0.0, False)
+        early_tick = early.update(t_early, caught, 959.77, T_NOMINAL_C, 0.0, False)
         early_names.extend(row.name for row in early_tick.new_rows)
     _check(
         "touchdown on the impact sample",
@@ -1996,42 +1970,22 @@ def run_self_test():
         " | ".join(early_names[:4]),
     )
 
-    # Faults after the landing, the way the bench demo is run.
+    # High pressure is logged. It is not a fault. Temperature still is.
     t = impact_t + 0.2
     state = _synth_state(t, DROP_HEIGHT_M, impact_t)
-    director.update(t, state, P_NOMINAL_HPA + 5.0, T_NOMINAL_C, state["lin_pos"][2], True)
+    director.update(t, state, 964.77, T_NOMINAL_C, state["lin_pos"][2], True)
     t += 0.1
-    tick = director.update(t, state, P_NOMINAL_HPA + 5.0, T_NOMINAL_C, state["lin_pos"][2], True)
-    fault_names = [row.name for row in tick.new_rows]
-    _check("pressure fault", fault_names == [FAULT_PRESSURE], str(fault_names))
-    _check("fault lamp", tick.fault_on, "pressure")
-    detect_t = t
-    t = detect_t + FAULT_RESPONSE_DELAY_S
-    tick = director.update(t, state, P_NOMINAL_HPA + 5.0, T_NOMINAL_C, state["lin_pos"][2], False)
-    response = [row.name for row in tick.new_rows]
-    _check(
-        "pressure response",
-        response == [FAULT_RESPONSE, FAULT_PRESSURE_ACTION],
-        " | ".join(response),
-    )
-    _check(
-        "pressure response delay",
-        abs(tick.new_rows[0].dt - (detect_t + FAULT_RESPONSE_DELAY_S)) < 1e-9,
-        tick.new_rows[0].stamp,
-    )
-    director.update(t, state, P_NOMINAL_HPA, T_NOMINAL_C, state["lin_pos"][2], True)
-    t += 0.1
-    tick = director.update(t, state, P_NOMINAL_HPA, T_NOMINAL_C, state["lin_pos"][2], True)
-    _check("pressure cleared", not tick.fault_on, "lamp off")
+    tick = director.update(t, state, 964.77, T_NOMINAL_C, state["lin_pos"][2], True)
+    _check("pressure is not a fault", not tick.fault_on and not tick.new_rows, "high pressure ignored")
 
     hot = T_FAULT_C + 1.0
-    director.update(t, state, P_NOMINAL_HPA, hot, state["lin_pos"][2], True)
+    director.update(t, state, 959.77, hot, state["lin_pos"][2], True)
     t += 0.1
-    tick = director.update(t, state, P_NOMINAL_HPA, hot, state["lin_pos"][2], True)
-    _check("temp fault", [row.name for row in tick.new_rows] == [FAULT_TEMP], "detected")
+    tick = director.update(t, state, 959.77, hot, state["lin_pos"][2], True)
+    _check("temp fault", [row.name for row in tick.new_rows] == [FAULT_TEMP] and tick.fault_on, "detected")
     detect_t = t
     t = detect_t + FAULT_RESPONSE_DELAY_S
-    tick = director.update(t, state, P_NOMINAL_HPA, hot, state["lin_pos"][2], False)
+    tick = director.update(t, state, 959.77, hot, state["lin_pos"][2], False)
     _check(
         "temp response",
         [row.name for row in tick.new_rows] == [FAULT_RESPONSE, FAULT_TEMP_ACTION_1, FAULT_TEMP_ACTION_2],
@@ -2047,7 +2001,7 @@ def run_self_test():
     held["lin_pos"] = (0.0, 0.0, 0.0)
     for _ in range(5):
         quiet.update(1.0, held, 1200.0, T_NOMINAL_C, -500.0, True)
-    _check("squeeze ignored while held", not quiet.heat_done and quiet.pressure_fault, "fault only")
+    _check("squeeze ignored while held", not quiet.heat_done and not quiet.temp_fault, "no entry, no fault")
 
     import tempfile
     fd, path = tempfile.mkstemp(suffix=".xlsx")
